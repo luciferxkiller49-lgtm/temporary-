@@ -289,7 +289,12 @@ class BotManager {
       try {
         const other = await this.sessionsCol.findOne({ _id: cleanNumber }, { projection: { appId: 1 } });
         if (other && String(other.appId) !== String(config.APP_ID)) {
-          const rows = await require('./lib/fleet').servers().catch(() => []);
+          // FIX: fleet().servers() { rows, total } object deta hai, array nahi — pehle
+          // seedha us object par `.find(...)` chalaya jata tha jo hamesha TypeError deta
+          // (is poore try/catch block ke andar chup chaap "stale link check failed" ban
+          // jata), is liye offline-node wala purana link KABHI clean nahi hota tha aur
+          // number hamesha "pehle se kisi node par linked" wale error mein phansa rehta.
+          const { rows } = await require('./lib/fleet').servers().catch(() => ({ rows: [] }));
           const node = rows.find((r) => String(r.id) === String(other.appId));
           if (!node || !node.online) {
             await this.sessionsCol.deleteOne({ _id: cleanNumber });
