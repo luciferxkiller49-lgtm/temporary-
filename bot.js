@@ -528,7 +528,21 @@ class BotManager {
           // ek alag broadcast-encryption use karta hai jise requestPlaceholderResend kabhi theek
           // nahi karta — is liye ek undecryptable channel post har ~2s mein hamesha ke liye
           // resend maangta rehta tha (infinite loop), jo connection ko bhi unstable kar sakta hai.
-          if (msg.key && !rj.endsWith('@g.us') && !rj.endsWith('@newsletter') && rj !== 'status@broadcast' && !msg.key.fromMe) {
+          //
+          // FIX 2: self-chat (apne hi number ko msg bhejna) mein WhatsApp HAMESHA
+          // `fromMe: true` deta hai — asli bot-ke-khud-bheje message ki echo ho ya
+          // user ka khud ko bheja naya .ping/.menu, dono fromMe:true hote hain.
+          // Pehle `!msg.key.fromMe` is poori recovery (STUB log + session key
+          // refresh + resend request) ko self-chat ke liye bhi bilkul band kar
+          // deta tha — matlab agar kabhi self-chat ki Signal session kharab ho
+          // jaye (jaisे is number par pehle Node #1/#2 par do jagah ek sath
+          // pairing attempt hone se hua tha), bot ko pata hi nahi chalta, koi
+          // log nahi, koi resend request nahi, koi theek karne ki koshish nahi —
+          // bas hamesha ke liye chup ho jata, bawajood "connected" dikhne ke.
+          // Ab self-chat (remoteJid === apna hi number) ko is exclude se nikal
+          // diya hai taake wahan bhi decrypt-fail recovery chale.
+          const isSelfChat = rj === `${cleanNumber}@s.whatsapp.net`;
+          if (msg.key && !rj.endsWith('@g.us') && !rj.endsWith('@newsletter') && rj !== 'status@broadcast' && (!msg.key.fromMe || isSelfChat)) {
             console.log(`[STUB] ${msg.key.id} from=${rj} type=${msg.messageStubType} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
             const noSession = JSON.stringify(msg.messageStubParameters || []).includes('No matching sessions');
             if (noSession && typeof sock.assertSessions === 'function') {
@@ -640,7 +654,11 @@ class BotManager {
 
         if (from === 'status@broadcast') {
           const gm = msg.message?.groupStatusMessageV2 || msg.message?.groupStatusMessage;
-          if (gm) {
+          // FIX: ye unconditionally (har group status par, har group mein) log karta tha.
+          // lib/antifeatures.js mein isi tarah ki diagnostic line pehle se GCSTATUS_DEBUG
+          // flag ke peeche hai — isay bhi usi flag ke sath consistent kar diya, taake
+          // default mein chup rahe, zaroorat par GCSTATUS_DEBUG=1 se wapas chalu ho jaye.
+          if (gm && process.env.GCSTATUS_DEBUG === '1') {
             console.log(`[GCSTATUS-DIAG] group status via status@broadcast — participant=${msg.key.participant} participantAlt=${msg.key.participantAlt} fromMe=${msg.key.fromMe} remoteJidAlt=${msg.key.remoteJidAlt}`);
           }
         }
@@ -753,8 +771,21 @@ class BotManager {
 
         const senderDigits = senderDigits0; // asli phone number (upar senderPN se)
         const isOwner = isMe || senderDigits === config.OWNER_NUMBER.replace(/[^0-9]/g, '');
+        // isInstanceOwner yahan upar le aaye (pehle neeche tha) taake private-mode
+        // check mein bhi use ho sake — dekhein neeche wala FIX.
+        const isInstanceOwner = isMe || senderDigits === botNumber || inList(instanceSettings.sudoList);
 
-        if (instanceSettings.mode === 'private' && !isOwner && trigger !== 'pair' && registry.find(trigger)?.category !== 'sad sang') {
+        // FIX: pehle sirf `isOwner` dekha jata tha, jo sirf do cheezein allow karta:
+        // (a) khud apne number se self-chat (fromMe), ya (b) GLOBAL config.OWNER_NUMBER
+        // (poore fleet ka ek hi master number). Har naye paired number ka DEFAULT mode
+        // 'private' hai ("self-only" — jo number pair hua USI ke liye), lekin agar us
+        // number ka asal malik self-chat ke bajaye apne kisi AUR phone/number se bot ko
+        // msg kare, wo global owner nahi hota to `isOwner` false, aur bot bilkul chup
+        // chaap (koi reaction/reply nahi) har command ignore kar deta — .ping/.menu
+        // literally koi jawab nahi dete the, bawajood connection online hone ke.
+        // Ab is instance ke asal malik (isInstanceOwner: botNumber se match ya
+        // sudoList) ko bhi private mode mein allow karte hain.
+        if (instanceSettings.mode === 'private' && !isOwner && !isInstanceOwner && trigger !== 'pair' && registry.find(trigger)?.category !== 'sad sang') {
           return;
         }
 
@@ -768,8 +799,6 @@ class BotManager {
           sock.sendMessage(from, { react: { text: '⌛', key: msg.key } }).catch(() => {});
           return;
         }
-
-        const isInstanceOwner = isMe || senderDigits === botNumber || inList(instanceSettings.sudoList);
 
         if (instanceSettings.recording) { try { await sock.sendPresenceUpdate('recording', from); } catch (e) {} }
 
