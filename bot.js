@@ -50,6 +50,18 @@ const BAILEYS_MAJOR = parseInt(BAILEYS_VERSION, 10) || 6;
 console.log(`[BOT-MGR] Baileys version: ${BAILEYS_VERSION}`);
 
 const MAX_MSG_AGE_SEC = parseInt(process.env.MAX_MSG_AGE_SEC || '90', 10);
+// WATCHDOG: kabhi kabhi WhatsApp ki connection "zombie" ho jati hai — socket khud ko
+// band (close event) nahi karta, is liye hamara reconnect logic kabhi chalta hi nahi,
+// aur WhatsApp ki "Linked Devices" list mein device active dikhti rehti hai bawajood
+// is ke ke asal mein koi message aa-ja nahi raha (jaise 8+ ghante baad connect hone ke
+// bawajood koi command/react kaam na karna). Ye har WATCHDOG_INTERVAL_MS mein check
+// karta hai: agar WATCHDOG_IDLE_MS se zyada waqt se koi activity (message/connection
+// event) nahi aayi, to WhatsApp ko ek halka ping bhej kar dekhta hai — jawab na aaye to
+// connection zombie maan kar force-reconnect kar deta hai (jo already-working reconnect
+// logic use karta hai, koi naya pairing code nahi chahiye hota).
+const WATCHDOG_INTERVAL_MS = parseInt(process.env.WATCHDOG_INTERVAL_MS || String(5 * 60 * 1000), 10);
+const WATCHDOG_IDLE_MS = parseInt(process.env.WATCHDOG_IDLE_MS || String(15 * 60 * 1000), 10);
+const WATCHDOG_PROBE_TIMEOUT_MS = parseInt(process.env.WATCHDOG_PROBE_TIMEOUT_MS || '20000', 10);
 // View-once ka auto-save ab default band (har message par Mongo/CPU kharch hota tha). Sirf .nice / .vv par kaam hota hai.
 // Purana auto-save chahiye to Config Var: VIEWONCE_AUTOSAVE=1
 const VIEWONCE_AUTOSAVE = process.env.VIEWONCE_AUTOSAVE === '1';
@@ -337,8 +349,31 @@ class BotManager {
       number: cleanNumber,
       status: 'connecting',
       pairingCode: null,
-      auth
+      auth,
+      lastActivityAt: Date.now()
     };
+
+    // WATCHDOG: dekhein upar wala comment. Har sock ke liye ek timer — jab wo sock
+    // 'close' hoga, neeche connection.update handler mein isko clear kar dete hain,
+    // (naya reconnect apna khud ka naya timer bana lega), is liye leak nahi hota.
+    instanceData.watchdogTimer = setInterval(async () => {
+      if (instanceData.status !== 'online') return;
+      if (Date.now() - instanceData.lastActivityAt < WATCHDOG_IDLE_MS) return;
+      try {
+        await Promise.race([
+          sock.query({
+            tag: 'iq',
+            attrs: { id: `watchdog-${Date.now()}`, to: '[email protected]', type: 'get', xmlns: 'w:p' },
+            content: [{ tag: 'ping', attrs: {} }],
+          }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('watchdog probe timeout')), WATCHDOG_PROBE_TIMEOUT_MS)),
+        ]);
+        instanceData.lastActivityAt = Date.now();
+      } catch (e) {
+        console.warn(`[WATCHDOG] +${cleanNumber}: connection zombie lag rahi hai (${e.message}) — force-reconnect kar rahe hain.`);
+        try { sock.end(new Error('watchdog: stale/zombie connection detected')); } catch (e2) {}
+      }
+    }, WATCHDOG_INTERVAL_MS);
     if (swapMode) {
       // naya connection abhi "pending": this.instances mein purani connection waise hi rehti hai
       const prevSwap = this.swaps.get(cleanNumber);
@@ -383,6 +418,8 @@ class BotManager {
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect } = update;
+
+      instanceData.lastActivityAt = Date.now(); // koi bhi connection event = socket zinda hai
 
       if (connection === 'connecting') {
         instanceData.status = 'connecting';
@@ -445,6 +482,7 @@ class BotManager {
 
       if (connection === 'close') {
         instanceData.status = 'disconnected';
+        clearInterval(instanceData.watchdogTimer); // naya reconnect apna naya watchdog banayega, isay leak hone se bachaya
         broadcast.stopPolling(cleanNumber); // band connection par timer nahi chalna chahiye (reconnect par 'open' dobara shuru karega)
         const statusCode = (lastDisconnect?.error instanceof Boom)
           ? lastDisconnect.error.output?.statusCode
@@ -516,6 +554,7 @@ class BotManager {
 
     const chSeen = new Set(); // channel post react: duplicate events se bachne ke liye
     const handleOne = async (msg) => {
+      instanceData.lastActivityAt = Date.now(); // WhatsApp se kuch bhi aaya — connection zinda hai
       try {
         if (msg && !msg.message && msg.messageStubType === 2 && msg.key?.remoteJid?.endsWith('@g.us')) {
           sessionFix.onDecryptFail(sock, listKeyIds, cleanNumber, msg.key.remoteJid, Date.now(), msg.messageStubParameters?.[0]);
