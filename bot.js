@@ -555,6 +555,15 @@ class BotManager {
     const chSeen = new Set(); // channel post react: duplicate events se bachne ke liye
     const handleOne = async (msg) => {
       instanceData.lastActivityAt = Date.now(); // WhatsApp se kuch bhi aaya — connection zinda hai
+      // DEBUG_INCOMING=1 Config Var laga kar dekha ja sakta hai ke koi message is bot tak
+      // POHOCH bhi raha hai ya nahi — baaki saari normal command processing kuch log nahi
+      // karti (sirf WhatsApp reaction dikhti hai), is liye "log mein kuch nahi" ka matlab
+      // "kaam nahi hua" nahi hota, bas "pata nahi chal raha" hota hai. Ye line us andhere
+      // ko khatam karti hai: on karne par har message ke liye ek line batati hai ke wo
+      // aaya, kahan se aaya, aur usme content tha ya nahi.
+      if (process.env.DEBUG_INCOMING === '1') {
+        console.log(`[INCOMING] +${cleanNumber} <- from=${msg?.key?.remoteJid} fromMe=${msg?.key?.fromMe} hasMsg=${!!msg?.message} stubType=${msg?.messageStubType}`);
+      }
       try {
         if (msg && !msg.message && msg.messageStubType === 2 && msg.key?.remoteJid?.endsWith('@g.us')) {
           sessionFix.onDecryptFail(sock, listKeyIds, cleanNumber, msg.key.remoteJid, Date.now(), msg.messageStubParameters?.[0]);
