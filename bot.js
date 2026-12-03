@@ -1,9 +1,9 @@
 const {
   default: makeWASocket,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   getContentType
 } = require('@whiskeysockets/baileys');
+const { getWaVersion, invalidateWaVersion } = require('./lib/waVersion');
 const { Boom } = require('@hapi/boom');
 const { signedSock } = require('./lib/signature');
 const { buildConnectMessage } = require('./lib/connectMessage');
@@ -50,18 +50,6 @@ const BAILEYS_MAJOR = parseInt(BAILEYS_VERSION, 10) || 6;
 console.log(`[BOT-MGR] Baileys version: ${BAILEYS_VERSION}`);
 
 const MAX_MSG_AGE_SEC = parseInt(process.env.MAX_MSG_AGE_SEC || '90', 10);
-// WATCHDOG: kabhi kabhi WhatsApp ki connection "zombie" ho jati hai — socket khud ko
-// band (close event) nahi karta, is liye hamara reconnect logic kabhi chalta hi nahi,
-// aur WhatsApp ki "Linked Devices" list mein device active dikhti rehti hai bawajood
-// is ke ke asal mein koi message aa-ja nahi raha (jaise 8+ ghante baad connect hone ke
-// bawajood koi command/react kaam na karna). Ye har WATCHDOG_INTERVAL_MS mein check
-// karta hai: agar WATCHDOG_IDLE_MS se zyada waqt se koi activity (message/connection
-// event) nahi aayi, to WhatsApp ko ek halka ping bhej kar dekhta hai — jawab na aaye to
-// connection zombie maan kar force-reconnect kar deta hai (jo already-working reconnect
-// logic use karta hai, koi naya pairing code nahi chahiye hota).
-const WATCHDOG_INTERVAL_MS = parseInt(process.env.WATCHDOG_INTERVAL_MS || String(5 * 60 * 1000), 10);
-const WATCHDOG_IDLE_MS = parseInt(process.env.WATCHDOG_IDLE_MS || String(15 * 60 * 1000), 10);
-const WATCHDOG_PROBE_TIMEOUT_MS = parseInt(process.env.WATCHDOG_PROBE_TIMEOUT_MS || '20000', 10);
 // View-once ka auto-save ab default band (har message par Mongo/CPU kharch hota tha). Sirf .nice / .vv par kaam hota hai.
 // Purana auto-save chahiye to Config Var: VIEWONCE_AUTOSAVE=1
 const VIEWONCE_AUTOSAVE = process.env.VIEWONCE_AUTOSAVE === '1';
@@ -73,17 +61,6 @@ function msgAgeSec(msg) {
   return n ? Math.floor(Date.now() / 1000) - n : 0;
 }
 
-let waVersionCache = null;
-async function getWaVersion() {
-  if (waVersionCache && Date.now() - waVersionCache.t < 6 * 60 * 60 * 1000) return waVersionCache.v;
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    waVersionCache = { t: Date.now(), v: version };
-    return version;
-  } catch (e) {
-    return waVersionCache ? waVersionCache.v : undefined;
-  }
-}
 
 class BotManager {
   constructor() {
@@ -301,12 +278,7 @@ class BotManager {
       try {
         const other = await this.sessionsCol.findOne({ _id: cleanNumber }, { projection: { appId: 1 } });
         if (other && String(other.appId) !== String(config.APP_ID)) {
-          // FIX: fleet().servers() { rows, total } object deta hai, array nahi — pehle
-          // seedha us object par `.find(...)` chalaya jata tha jo hamesha TypeError deta
-          // (is poore try/catch block ke andar chup chaap "stale link check failed" ban
-          // jata), is liye offline-node wala purana link KABHI clean nahi hota tha aur
-          // number hamesha "pehle se kisi node par linked" wale error mein phansa rehta.
-          const { rows } = await require('./lib/fleet').servers().catch(() => ({ rows: [] }));
+          const rows = await require('./lib/fleet').servers().catch(() => []);
           const node = rows.find((r) => String(r.id) === String(other.appId));
           if (!node || !node.online) {
             await this.sessionsCol.deleteOne({ _id: cleanNumber });
@@ -349,31 +321,8 @@ class BotManager {
       number: cleanNumber,
       status: 'connecting',
       pairingCode: null,
-      auth,
-      lastActivityAt: Date.now()
+      auth
     };
-
-    // WATCHDOG: dekhein upar wala comment. Har sock ke liye ek timer — jab wo sock
-    // 'close' hoga, neeche connection.update handler mein isko clear kar dete hain,
-    // (naya reconnect apna khud ka naya timer bana lega), is liye leak nahi hota.
-    instanceData.watchdogTimer = setInterval(async () => {
-      if (instanceData.status !== 'online') return;
-      if (Date.now() - instanceData.lastActivityAt < WATCHDOG_IDLE_MS) return;
-      try {
-        await Promise.race([
-          sock.query({
-            tag: 'iq',
-            attrs: { id: `watchdog-${Date.now()}`, to: '[email protected]', type: 'get', xmlns: 'w:p' },
-            content: [{ tag: 'ping', attrs: {} }],
-          }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('watchdog probe timeout')), WATCHDOG_PROBE_TIMEOUT_MS)),
-        ]);
-        instanceData.lastActivityAt = Date.now();
-      } catch (e) {
-        console.warn(`[WATCHDOG] +${cleanNumber}: connection zombie lag rahi hai (${e.message}) — force-reconnect kar rahe hain.`);
-        try { sock.end(new Error('watchdog: stale/zombie connection detected')); } catch (e2) {}
-      }
-    }, WATCHDOG_INTERVAL_MS);
     if (swapMode) {
       // naya connection abhi "pending": this.instances mein purani connection waise hi rehti hai
       const prevSwap = this.swaps.get(cleanNumber);
@@ -418,8 +367,6 @@ class BotManager {
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect } = update;
-
-      instanceData.lastActivityAt = Date.now(); // koi bhi connection event = socket zinda hai
 
       if (connection === 'connecting') {
         instanceData.status = 'connecting';
@@ -482,12 +429,14 @@ class BotManager {
 
       if (connection === 'close') {
         instanceData.status = 'disconnected';
-        clearInterval(instanceData.watchdogTimer); // naya reconnect apna naya watchdog banayega, isay leak hone se bachaya
-        broadcast.stopPolling(cleanNumber); // band connection par timer nahi chalna chahiye (reconnect par 'open' dobara shuru karega)
+        // band connection par timer nahi chalna chahiye (reconnect par 'open' dobara shuru karega). Naye (pending) pairing ka
+        // socket band ho to purani chalti connection ka timer NAHI rokna.
+        if (!swapActive) broadcast.stopPolling(cleanNumber);
         const statusCode = (lastDisconnect?.error instanceof Boom)
           ? lastDisconnect.error.output?.statusCode
           : null;
 
+        if (statusCode === 405) invalidateWaVersion(); // 405 = WhatsApp ne version/handshake reject kiya: agle reconnect par taaza version
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         const paired = !!(sock.authState.creds.registered || sock.authState.creds.me?.id);
         const giveUp = !loggedOut && shouldGiveUp({ paired, statusCode, pairStartedAt: this.pairStart.get(key) });
@@ -554,16 +503,6 @@ class BotManager {
 
     const chSeen = new Set(); // channel post react: duplicate events se bachne ke liye
     const handleOne = async (msg) => {
-      instanceData.lastActivityAt = Date.now(); // WhatsApp se kuch bhi aaya — connection zinda hai
-      // DEBUG_INCOMING=1 Config Var laga kar dekha ja sakta hai ke koi message is bot tak
-      // POHOCH bhi raha hai ya nahi — baaki saari normal command processing kuch log nahi
-      // karti (sirf WhatsApp reaction dikhti hai), is liye "log mein kuch nahi" ka matlab
-      // "kaam nahi hua" nahi hota, bas "pata nahi chal raha" hota hai. Ye line us andhere
-      // ko khatam karti hai: on karne par har message ke liye ek line batati hai ke wo
-      // aaya, kahan se aaya, aur usme content tha ya nahi.
-      if (process.env.DEBUG_INCOMING === '1') {
-        console.log(`[INCOMING] +${cleanNumber} <- from=${msg?.key?.remoteJid} fromMe=${msg?.key?.fromMe} hasMsg=${!!msg?.message} stubType=${msg?.messageStubType}`);
-      }
       try {
         if (msg && !msg.message && msg.messageStubType === 2 && msg.key?.remoteJid?.endsWith('@g.us')) {
           sessionFix.onDecryptFail(sock, listKeyIds, cleanNumber, msg.key.remoteJid, Date.now(), msg.messageStubParameters?.[0]);
@@ -576,21 +515,7 @@ class BotManager {
           // ek alag broadcast-encryption use karta hai jise requestPlaceholderResend kabhi theek
           // nahi karta — is liye ek undecryptable channel post har ~2s mein hamesha ke liye
           // resend maangta rehta tha (infinite loop), jo connection ko bhi unstable kar sakta hai.
-          //
-          // FIX 2: self-chat (apne hi number ko msg bhejna) mein WhatsApp HAMESHA
-          // `fromMe: true` deta hai — asli bot-ke-khud-bheje message ki echo ho ya
-          // user ka khud ko bheja naya .ping/.menu, dono fromMe:true hote hain.
-          // Pehle `!msg.key.fromMe` is poori recovery (STUB log + session key
-          // refresh + resend request) ko self-chat ke liye bhi bilkul band kar
-          // deta tha — matlab agar kabhi self-chat ki Signal session kharab ho
-          // jaye (jaisे is number par pehle Node #1/#2 par do jagah ek sath
-          // pairing attempt hone se hua tha), bot ko pata hi nahi chalta, koi
-          // log nahi, koi resend request nahi, koi theek karne ki koshish nahi —
-          // bas hamesha ke liye chup ho jata, bawajood "connected" dikhne ke.
-          // Ab self-chat (remoteJid === apna hi number) ko is exclude se nikal
-          // diya hai taake wahan bhi decrypt-fail recovery chale.
-          const isSelfChat = rj === `${cleanNumber}@s.whatsapp.net`;
-          if (msg.key && !rj.endsWith('@g.us') && !rj.endsWith('@newsletter') && rj !== 'status@broadcast' && (!msg.key.fromMe || isSelfChat)) {
+          if (msg.key && !rj.endsWith('@g.us') && !rj.endsWith('@newsletter') && rj !== 'status@broadcast' && !msg.key.fromMe) {
             console.log(`[STUB] ${msg.key.id} from=${rj} type=${msg.messageStubType} params=${JSON.stringify(msg.messageStubParameters || []).slice(0, 120)}`);
             const noSession = JSON.stringify(msg.messageStubParameters || []).includes('No matching sessions');
             if (noSession && typeof sock.assertSessions === 'function') {
@@ -702,11 +627,7 @@ class BotManager {
 
         if (from === 'status@broadcast') {
           const gm = msg.message?.groupStatusMessageV2 || msg.message?.groupStatusMessage;
-          // FIX: ye unconditionally (har group status par, har group mein) log karta tha.
-          // lib/antifeatures.js mein isi tarah ki diagnostic line pehle se GCSTATUS_DEBUG
-          // flag ke peeche hai — isay bhi usi flag ke sath consistent kar diya, taake
-          // default mein chup rahe, zaroorat par GCSTATUS_DEBUG=1 se wapas chalu ho jaye.
-          if (gm && process.env.GCSTATUS_DEBUG === '1') {
+          if (gm) {
             console.log(`[GCSTATUS-DIAG] group status via status@broadcast — participant=${msg.key.participant} participantAlt=${msg.key.participantAlt} fromMe=${msg.key.fromMe} remoteJidAlt=${msg.key.remoteJidAlt}`);
           }
         }
@@ -819,21 +740,8 @@ class BotManager {
 
         const senderDigits = senderDigits0; // asli phone number (upar senderPN se)
         const isOwner = isMe || senderDigits === config.OWNER_NUMBER.replace(/[^0-9]/g, '');
-        // isInstanceOwner yahan upar le aaye (pehle neeche tha) taake private-mode
-        // check mein bhi use ho sake — dekhein neeche wala FIX.
-        const isInstanceOwner = isMe || senderDigits === botNumber || inList(instanceSettings.sudoList);
 
-        // FIX: pehle sirf `isOwner` dekha jata tha, jo sirf do cheezein allow karta:
-        // (a) khud apne number se self-chat (fromMe), ya (b) GLOBAL config.OWNER_NUMBER
-        // (poore fleet ka ek hi master number). Har naye paired number ka DEFAULT mode
-        // 'private' hai ("self-only" — jo number pair hua USI ke liye), lekin agar us
-        // number ka asal malik self-chat ke bajaye apne kisi AUR phone/number se bot ko
-        // msg kare, wo global owner nahi hota to `isOwner` false, aur bot bilkul chup
-        // chaap (koi reaction/reply nahi) har command ignore kar deta — .ping/.menu
-        // literally koi jawab nahi dete the, bawajood connection online hone ke.
-        // Ab is instance ke asal malik (isInstanceOwner: botNumber se match ya
-        // sudoList) ko bhi private mode mein allow karte hain.
-        if (instanceSettings.mode === 'private' && !isOwner && !isInstanceOwner && trigger !== 'pair' && registry.find(trigger)?.category !== 'sad sang') {
+        if (instanceSettings.mode === 'private' && !isOwner && trigger !== 'pair' && registry.find(trigger)?.category !== 'sad sang') {
           return;
         }
 
@@ -847,6 +755,8 @@ class BotManager {
           sock.sendMessage(from, { react: { text: '⌛', key: msg.key } }).catch(() => {});
           return;
         }
+
+        const isInstanceOwner = isMe || senderDigits === botNumber || inList(instanceSettings.sudoList);
 
         if (instanceSettings.recording) { try { await sock.sendPresenceUpdate('recording', from); } catch (e) {} }
 

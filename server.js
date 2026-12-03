@@ -133,10 +133,13 @@ async function start() {
 
   try {
     console.log(`[INIT] Connecting to MongoDB...`);
-    mongoClient = new MongoClient(config.MONGODB_URI);
+    // maxPoolSize: har dyno default 100 connections tak khol sakta tha; 10 dynos x 100 Atlas free tier (500 limit) se zyada ho sakta hai.
+    mongoClient = new MongoClient(config.MONGODB_URI, { maxPoolSize: parseInt(process.env.MONGO_POOL || '20', 10) });
     await mongoClient.connect();
-    const db = mongoClient.db('naeembot');
-    console.log(`[INIT] Connected to MongoDB database 'naeembot'.`);
+    // DB_NAME: naye/alag sessions ke liye (jaise temporary deployment) — default pehle jaisa 'naeembot'
+    const dbName = process.env.DB_NAME || 'naeembot';
+    const db = mongoClient.db(dbName);
+    console.log(`[INIT] Connected to MongoDB database '${dbName}'.`);
 
     // PEHLE port par sunna shuru (Heroku boot timeout se bachne ke liye), phir numbers resume hote hain
     app.listen(config.PORT, () => {
